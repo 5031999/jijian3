@@ -86,10 +86,80 @@
             border-left-color: #667eea;
         }
 
-        .nav-arrow {
-            font-size: 12px;
-            transition: transform 0.3s ease;
-            color: #95a5a6;
+        .search-panel {
+            padding: 18px 20px;
+            background: white;
+            border-bottom: 1px solid #e0e0e0;
+        }
+
+        .search-input {
+            width: calc(100% - 90px);
+            padding: 10px 12px;
+            border: 1px solid #ced4da;
+            border-radius: 8px;
+            background: #f8f9fa;
+            color: #2c3e50;
+            outline: none;
+            transition: border-color 0.2s ease;
+            margin-right: 8px;
+        }
+
+        .search-input:focus {
+            border-color: #667eea;
+            background: white;
+        }
+
+        .search-button,
+        .clear-button {
+            padding: 10px 14px;
+            border: none;
+            border-radius: 8px;
+            background: #667eea;
+            color: white;
+            cursor: pointer;
+            transition: background 0.2s ease;
+        }
+
+        .clear-button {
+            background: #95a5a6;
+        }
+
+        .search-button:hover,
+        .clear-button:hover {
+            background: #5a67d8;
+        }
+
+        .search-button:active,
+        .clear-button:active {
+            transform: translateY(1px);
+        }
+
+        .search-info {
+            padding: 20px;
+            color: #34495e;
+            font-size: 14px;
+        }
+
+        .sidebar-content {
+            padding: 0 0 20px;
+        }
+
+        .nav-section {
+            margin-bottom: 8px;
+        }
+
+        .nav-section-title {
+            font-size: 15px;
+            font-weight: 600;
+            color: #2c3e50;
+            padding: 14px 20px;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            border-left: 4px solid transparent;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: white;
         }
 
         .nav-arrow.rotated {
@@ -320,6 +390,11 @@
             <div class="sidebar-header">
                 <div class="sidebar-title">📚 法律法规</div>
             </div>
+            <div class="search-panel">
+                <input id="search-input" class="search-input" type="text" placeholder="输入标题或内容搜索法规..." />
+                <button id="search-button" class="search-button" type="button">搜索</button>
+                <button id="clear-button" class="clear-button" type="button">清除</button>
+            </div>
             <div class="sidebar-content">
                 {% if structured_data %}
                     {% for catalog, data in structured_data.items %}
@@ -374,13 +449,14 @@
         </div>
 
         <div class="content" id="content-area">
-            <div class="content-placeholder">
+            <div class="content-placeholder" id="default-placeholder">
                 <div class="placeholder-icon">📖</div>
                 <div class="placeholder-title">法律法规查询</div>
                 <div class="placeholder-subtitle">专业、便捷的法律知识检索平台</div>
                 <div class="placeholder-tips">← 请点击左侧目录浏览法规内容</div>
             </div>
         </div>
+        <div class="search-info" id="search-info" style="display:none;"></div>
     </div>
 
     <script>
@@ -421,6 +497,39 @@
             return str;
         }
 
+        function normalizeText(str) {
+            if (!str) return '';
+            const text = unescapeString(str);
+            return text.toLowerCase().replace(/\s+/g, ' ').trim();
+        }
+
+        function escapeHtml(text) {
+            const container = document.createElement('div');
+            container.textContent = text;
+            return container.innerHTML;
+        }
+
+        function highlightQuery(text, query) {
+            if (!query) {
+                return escapeHtml(text);
+            }
+            const escapedText = escapeHtml(text);
+            const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const regex = new RegExp(`(${escapedQuery})`, 'gi');
+            return escapedText.replace(regex, '<mark>$1</mark>');
+        }
+
+        function setSearchInfo(text) {
+            const info = document.getElementById('search-info');
+            if (!text) {
+                info.style.display = 'none';
+                info.textContent = '';
+                return;
+            }
+            info.style.display = 'block';
+            info.textContent = text;
+        }
+
         function showContent(element) {
             document.querySelectorAll('.nav-item').forEach(item => {
                 item.classList.remove('active');
@@ -433,28 +542,134 @@
             // 关键步骤：还原转义字符
             content = unescapeString(content);
 
-            const contentArea = document.getElementById('content-area');
+            const query = document.getElementById('search-input').value.trim();
+            const titleHtml = query ? highlightQuery(title, query) : escapeHtml(title);
+            const contentHtml = query ? highlightQuery(content, query) : escapeHtml(content);
 
+            const contentArea = document.getElementById('content-area');
+            contentArea.innerHTML = `
+                <div class="content-display">
+                    <div class="content-title">${titleHtml}</div>
+                    <div class="content-text" id="display-content-box"></div>
+                </div>
+            `;
+
+            const displayBox = document.getElementById('display-content-box');
             if (!content || content.trim() === '') {
-                contentArea.innerHTML = `
-                    <div class="content-display">
-                        <div class="content-title">${title}</div>
-                        <div class="empty-content">暂无内容</div>
+                displayBox.innerHTML = '<div class="empty-content">暂无内容</div>';
+            } else {
+                displayBox.innerHTML = contentHtml;
+            }
+        }
+
+        function updateSectionVisibility() {
+            document.querySelectorAll('.nav-section').forEach(section => {
+                const navItems = section.querySelectorAll('.nav-item');
+                const visibleItems = Array.from(navItems).filter(item => item.style.display !== 'none');
+                const subsectionElements = section.querySelectorAll('.sub-section');
+
+                let sectionHasVisible = false;
+                subsectionElements.forEach(subSection => {
+                    const subItems = subSection.querySelectorAll('.nav-item');
+                    const visibleSubItems = Array.from(subItems).filter(item => item.style.display !== 'none');
+                    const subItemsContainer = subSection.querySelector('.sub-items');
+                    const subHeader = subSection.querySelector('.sub-section-title');
+
+                    if (visibleSubItems.length > 0) {
+                        subSection.style.display = '';
+                        subItemsContainer.classList.add('expanded');
+                        subHeader.classList.add('active');
+                        sectionHasVisible = true;
+                    } else {
+                        subSection.style.display = 'none';
+                    }
+                });
+
+                const directContainer = section.querySelector('.nav-items');
+                if (visibleItems.length > 0) {
+                    section.style.display = '';
+                    sectionHasVisible = true;
+                } else if (subsectionElements.length === 0) {
+                    section.style.display = 'none';
+                }
+
+                if (!sectionHasVisible) {
+                    section.style.display = 'none';
+                }
+            });
+        }
+
+        function performSearch(query) {
+            const normalizedQuery = query.toLowerCase().trim();
+            const allItems = document.querySelectorAll('.nav-item');
+            let matchCount = 0;
+
+            allItems.forEach(item => {
+                const titleText = normalizeText(item.getAttribute('data-title') || '');
+                const contentText = normalizeText(item.getAttribute('data-content') || '');
+                const combined = `${titleText} ${contentText}`;
+
+                if (!normalizedQuery || combined.includes(normalizedQuery)) {
+                    item.style.display = '';
+                    matchCount += 1;
+                } else {
+                    item.style.display = 'none';
+                }
+            });
+
+            updateSectionVisibility();
+
+            const infoMessage = normalizedQuery
+                ? `搜索关键词 “${query}” ，共找到 ${matchCount} 条匹配结果。`
+                : '';
+            setSearchInfo(infoMessage);
+
+            const defaultPlaceholder = document.getElementById('default-placeholder');
+            if (defaultPlaceholder) {
+                defaultPlaceholder.style.display = matchCount ? 'none' : '';
+            }
+
+            if (normalizedQuery && matchCount > 0) {
+                const firstVisible = document.querySelector('.nav-item:not([style*="display: none"])');
+                if (firstVisible) {
+                    showContent(firstVisible);
+                }
+            } else if (normalizedQuery) {
+                document.getElementById('content-area').innerHTML = `
+                    <div class="content-placeholder">
+                        <div class="placeholder-icon">🔍</div>
+                        <div class="placeholder-title">未找到匹配结果</div>
+                        <div class="placeholder-subtitle">请尝试更换关键词或删除多余的字符。</div>
                     </div>
                 `;
             } else {
-                // 先创建好 HTML 结构
-                contentArea.innerHTML = `
-                    <div class="content-display">
-                        <div class="content-title">${title}</div>
-                        <div class="content-text" id="display-content-box"></div>
+                document.getElementById('content-area').innerHTML = `
+                    <div class="content-placeholder">
+                        <div class="placeholder-icon">📖</div>
+                        <div class="placeholder-title">法律法规查询</div>
+                        <div class="placeholder-subtitle">专业、便捷的法律知识检索平台</div>
+                        <div class="placeholder-tips">← 请点击左侧目录浏览法规内容</div>
                     </div>
                 `;
-
-                // 使用 innerText 赋值，配合 CSS white-space: pre-wrap 实现完美换行
-                document.getElementById('display-content-box').innerText = content;
             }
         }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            const searchInput = document.getElementById('search-input');
+            const searchButton = document.getElementById('search-button');
+            const clearButton = document.getElementById('clear-button');
+
+            function handleSearch() {
+                performSearch(searchInput.value);
+            }
+
+            searchInput.addEventListener('input', handleSearch);
+            searchButton.addEventListener('click', handleSearch);
+            clearButton.addEventListener('click', () => {
+                searchInput.value = '';
+                performSearch('');
+            });
+        });
     </script>
 </body>
 </html>

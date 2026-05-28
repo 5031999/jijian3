@@ -26,10 +26,60 @@ from .insert_doc_format import insert_to_word
 
 # 全局进度存储（临时缓存，用于实时SSE推送）
 progress_store = {}
+# 全局百分比进度存储（用于阶段性进度控制）
+task_percent_store = {}
 
 # 全局任务队列管理
 queue_processing = False
 queue_lock = threading.Lock()
+
+
+def init_task_percent(task_id):
+    """初始化任务百分比进度。"""
+    task_id = str(task_id)
+    task_percent_store[task_id] = 0
+
+
+def send_task_percent(task_id, percent, send_progress, message=None):
+    """发送百分比进度消息，并同步到进度缓存与数据库。"""
+    task_id = str(task_id)
+    percent = max(0, min(100, int(percent)))
+    task_percent_store[task_id] = percent
+    payload = {
+        'type': 'progress_percent',
+        'percent': percent,
+        'message': message or f'当前进度: {percent}%'
+    }
+    send_progress(payload)
+
+
+def increment_stage_progress(task_id, send_progress, step=20, message=None):
+    """其他模块调用该方法，每次增加指定百分比（默认20%）。"""
+    task_id = str(task_id)
+    current = task_percent_store.get(task_id, 0)
+    new_percent = min(100, current + step)
+    task_percent_store[task_id] = new_percent
+    payload = {
+        'type': 'progress_percent',
+        'percent': new_percent,
+        'message': message or f'阶段完成，当前进度：{new_percent}%'
+    }
+    send_progress(payload)
+
+
+def count_document_files(current_path):
+    """统计当前目录下所有文档文件数量。"""
+    total = 0
+    for item in os.listdir(current_path):
+        full_path = os.path.join(current_path, item)
+        if os.path.isdir(full_path):
+            total += count_document_files(full_path)
+            continue
+        ext = os.path.splitext(item)[1].lower()
+        # 将图片也视为“文档”参与文档转txt的进度统计
+        if ext in [".doc", ".docx", ".pdf", ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"]:
+            total += 1
+    return total
 
 BASE_SAVE_DIR = r"D:\2222"
 
@@ -109,6 +159,9 @@ def process_task_file(task, send_progress):
         # 这里假设task.file_path存储的是zip文件路径
         # 如果zip_file_path不存在，则跳过此任务
         
+        task_id_str = str(task.id)
+        init_task_percent(task_id_str)
+        send_task_percent(task_id_str, 0, send_progress, '开始处理压缩包，进度 0%')
         send_progress({'type': 'start', 'message': '开始处理压缩包...'})
         
         # 从文件系统读取zip内容
@@ -158,14 +211,14 @@ def process_task_file(task, send_progress):
         extractor = TextExtractor()
         send_progress({'type': 'progress', 'message': '开始处理文件...'})
 
-        processed_files = process_folder_with_progress(upload_root, extractor, send_progress, max_workers=8)
+        processed_files = process_folder_with_progress(upload_root, extractor, send_progress, max_workers=8, task_id=task_id_str)
 
         for file_info in processed_files:
             send_progress({'type': 'file_processed', 'file': file_info})
         
         # 执行链条处理
         send_progress({'type': 'progress', 'message': '所有文件处理完成，开始执行链条处理接口...'})
-        #jiekou(save_root, task.id, send_progress)
+        jiekou(save_root, task.id, send_progress)
         send_progress({'type': 'complete', 'data': [{'file_name': root_folder, 'save_path': upload_root}]})
 
     except Exception as e:
@@ -284,16 +337,23 @@ def process_save(request):
 # =========================
 # 📁 递归处理目录 - 带进度 & 多线程图片OCR
 # =========================
-def process_folder_with_progress(current_path, extractor, send_progress, max_workers=8):
+def process_folder_with_progress(current_path, extractor, send_progress, max_workers=8, task_id=None, doc_progress=None):
     processed_files = []
     image_files = []
+
+    # 初始化文档统计进度
+    if doc_progress is None:
+        doc_total = count_document_files(current_path)
+        doc_progress = {'total': doc_total, 'processed': 0}
+        if task_id is not None and doc_total == 0:
+            send_task_percent(task_id, 20, send_progress, '文档转txt阶段完成，当前进度 20%')
 
     # 遍历当前目录
     for item in os.listdir(current_path):
         full_path = os.path.join(current_path, item)
 
         if os.path.isdir(full_path):
-            sub_processed = process_folder_with_progress(full_path, extractor, send_progress, max_workers)
+            sub_processed = process_folder_with_progress(full_path, extractor, send_progress, max_workers, task_id=task_id, doc_progress=doc_progress)
             processed_files.extend(sub_processed)
             continue
 
@@ -312,6 +372,16 @@ def process_folder_with_progress(current_path, extractor, send_progress, max_wor
             })
             process_document(full_path, extractor)
             txt_path = os.path.splitext(full_path)[0] + ".txt"
+
+            # 更新文档转txt阶段进度
+            doc_progress['processed'] += 1
+            if task_id is not None and doc_progress['total'] > 0:
+                current_percent = min(20, int(20 * doc_progress['processed'] / doc_progress['total']))
+                send_task_percent(task_id, current_percent, send_progress,
+                                  f'文档转txt进度：{current_percent}% ({doc_progress["processed"]}/{doc_progress["total"]})')
+            elif task_id is not None:
+                send_task_percent(task_id, 20, send_progress, '文档转txt阶段完成，当前进度 20%')
+
             # 发送完成处理信号
             send_progress({
                 'type': 'file_complete',
@@ -328,6 +398,8 @@ def process_folder_with_progress(current_path, extractor, send_progress, max_wor
         image_files = sorted(list(set(image_files)), key=lambda x: os.path.basename(x))
 
         all_text = []
+        # 用于在多线程中安全更新文档统计进度
+        doc_lock = threading.Lock()
 
         def ocr_worker(img_path):
             try:
@@ -340,7 +412,18 @@ def process_folder_with_progress(current_path, extractor, send_progress, max_wor
                 })
                 
                 text = extractor.extract_text(img_path)
-                
+
+                # 成功后更新文档转txt阶段进度（把图片也计入总数）
+                if task_id is not None:
+                    with doc_lock:
+                        doc_progress['processed'] += 1
+                        if doc_progress['total'] > 0:
+                            current_percent = min(20, int(20 * doc_progress['processed'] / doc_progress['total']))
+                            send_task_percent(task_id, current_percent, send_progress,
+                                              f'文档转txt进度：{current_percent}% ({doc_progress["processed"]}/{doc_progress["total"]})')
+                        else:
+                            send_task_percent(task_id, 20, send_progress, '文档转txt阶段完成，当前进度 20%')
+
                 # 发送完成处理信号
                 send_progress({
                     'type': 'file_complete',
@@ -360,6 +443,17 @@ def process_folder_with_progress(current_path, extractor, send_progress, max_wor
                     'file_path': img_path,
                     'error': str(e)
                 })
+                # 即使失败，也将已处理计数加一，以避免进度卡住
+                if task_id is not None:
+                    with doc_lock:
+                        doc_progress['processed'] += 1
+                        if doc_progress['total'] > 0:
+                            current_percent = min(20, int(20 * doc_progress['processed'] / doc_progress['total']))
+                            send_task_percent(task_id, current_percent, send_progress,
+                                              f'文档转txt进度：{current_percent}% ({doc_progress["processed"]}/{doc_progress["total"]})')
+                        else:
+                            send_task_percent(task_id, 20, send_progress, '文档转txt阶段完成，当前进度 20%')
+
                 return f"\n===== {os.path.basename(img_path)} =====\n【OCR失败】"
 
         # ⭐ 使用 executor.map 保证顺序
@@ -407,107 +501,107 @@ def jiekou(save_root, task_id, send_progress):
         
         send_progress({'type': 'progress', 'message': f'[链条处理] 获取任务信息成功，路径: {save_root}'})
 
-        #duiji11111(save_root,task_id,send_progress)
+        duiji11111(save_root,task_id,send_progress)
         print(save_root)
 
-        ###### 需要连调的函数放在这里
-        root = save_root 
-        # root = r"D:\2222\20260512_092713"
-        print("root:",root)
-        ## 读取目录下的文件夹
-        for name in os.listdir(root):
-            full_folder_path = os.path.join(root,name)
-            print(full_folder_path)  ## D:\2222\20260426_194613\xxx案卷
+        # ###### 需要连调的函数放在这里
+        # root = save_root 
+        # # root = r"D:\2222\20260512_092713"
+        # print("root:",root)
+        # ## 读取目录下的文件夹
+        # for name in os.listdir(root):
+        #     full_folder_path = os.path.join(root,name)
+        #     print(full_folder_path)  ## D:\2222\20260426_194613\xxx案卷
 
-            print("=========== 进入第二点处理：审理报告 ==============")
-            t1 = time.time()
-            send_progress({'type': 'progress', 'message': f'正在分析审理报告存在的问题...'})
-            shenlibaogao_path = get_shenlibaogao_path(full_folder_path)
-            print("审理报告路径：", shenlibaogao_path)
-            point_2_main(full_folder_path, shenlibaogao_path, send_progress)
-            t2 = time.time()
-            cost_min = (t2 - t1) / 60
-            print(f"第二点处理耗时：{cost_min:.2f}分钟")
-            send_progress({'type': 'progress', 'message': f'审理报告分析成功，用时{cost_min}分钟'})
-            print("============= 第二点处理完成：审理报告=============")
+        #     print("=========== 进入第二点处理：审理报告 ==============")
+        #     t1 = time.time()
+        #     send_progress({'type': 'progress', 'message': f'正在分析审理报告存在的问题...'})
+        #     shenlibaogao_path = get_shenlibaogao_path(full_folder_path)
+        #     print("审理报告路径：", shenlibaogao_path)
+        #     point_2_main(full_folder_path, shenlibaogao_path, send_progress)
+        #     t2 = time.time()
+        #     cost_min = (t2 - t1) / 60
+        #     print(f"第二点处理耗时：{cost_min:.2f}分钟")
+        #     send_progress({'type': 'progress', 'message': f'审理报告分析成功，用时{cost_min}分钟'})
+        #     print("============= 第二点处理完成：审理报告=============")
 
-            ## 这个当成根目录  得到需要分发的文件字典
-            print("=========== 开始处理文件分发 ===============")
-            send_progress({'type': 'progress', 'message': f'开始进行文件分发...'})
-            file_dict = file_depart_main(full_folder_path, send_progress)
-            send_progress({'type': 'progress', 'message': f'文件分发完成'})
-            print("file_dict:",file_dict)
-            send_progress({'type': 'progress', 'message': f'开始进行文件处理...'})
-            ppp_main(full_folder_path, send_progress)
-            t3 = time.time()
-            cost_min = (t3 - t2) / 60
-            send_progress({'type': 'progress', 'message': f'文件处理成功，耗时{cost_min}分钟'})
-            print(f"文件分发处理耗时：{cost_min:.2f}分钟")
-            print("============== 文件分发处理完成 =============")
+        #     ## 这个当成根目录  得到需要分发的文件字典
+        #     print("=========== 开始处理文件分发 ===============")
+        #     send_progress({'type': 'progress', 'message': f'开始进行文件分发...'})
+        #     file_dict = file_depart_main(full_folder_path, send_progress)
+        #     send_progress({'type': 'progress', 'message': f'文件分发完成'})
+        #     print("file_dict:",file_dict)
+        #     send_progress({'type': 'progress', 'message': f'开始进行文件处理...'})
+        #     ppp_main(full_folder_path, send_progress)
+        #     t3 = time.time()
+        #     cost_min = (t3 - t2) / 60
+        #     send_progress({'type': 'progress', 'message': f'文件处理成功，耗时{cost_min}分钟'})
+        #     print(f"文件分发处理耗时：{cost_min:.2f}分钟")
+        #     print("============== 文件分发处理完成 =============")
 
-            # 时间处理-lbc
-            print("========== 开始处理目录 =================")
-            send_progress({'type': 'progress', 'message': f'开始分析目录...'})
-            Judge_mulu_main(full_folder_path, send_progress)
-            t4 = time.time()
-            cost_min = (t4 - t3) / 60
-            print(f"处理目录耗时：{cost_min:.2f}分钟")
-            send_progress({'type': 'progress', 'message': f'目录分析完成，耗时{cost_min}分钟'})
-            print("============== 目录处理完成 =================")
+        #     # 时间处理-lbc
+        #     print("========== 开始处理目录 =================")
+        #     send_progress({'type': 'progress', 'message': f'开始分析目录...'})
+        #     Judge_mulu_main(full_folder_path, send_progress)
+        #     t4 = time.time()
+        #     cost_min = (t4 - t3) / 60
+        #     print(f"处理目录耗时：{cost_min:.2f}分钟")
+        #     send_progress({'type': 'progress', 'message': f'目录分析完成，耗时{cost_min}分钟'})
+        #     print("============== 目录处理完成 =================")
 
-            print("============== 开始图片签字、捺印盖章识别 =============")
-            send_progress({'type': 'progress', 'message': f'开始分析文件规范性(是否签字捺印盖章)...'})
-            Judge_sig_main(full_folder_path, send_progress)
-            t5 = time.time()
-            cost_min = (t5 - t4) / 60
-            print(f"图片签字、捺印盖章识别耗时：{cost_min:.2f}分钟")
-            send_progress({'type': 'progress', 'message': f'文件规范性分析完成，耗时{cost_min}分钟'})
-            print("================ 图片签字、捺印盖章识别完成 =============")
+        #     print("============== 开始图片签字、捺印盖章识别 =============")
+        #     send_progress({'type': 'progress', 'message': f'开始分析文件规范性(是否签字捺印盖章)...'})
+        #     Judge_sig_main(full_folder_path, send_progress)
+        #     t5 = time.time()
+        #     cost_min = (t5 - t4) / 60
+        #     print(f"图片签字、捺印盖章识别耗时：{cost_min:.2f}分钟")
+        #     send_progress({'type': 'progress', 'message': f'文件规范性分析完成，耗时{cost_min}分钟'})
+        #     print("================ 图片签字、捺印盖章识别完成 =============")
 
-            print("=================== 开始时间线处理 ==================")
-            send_progress({'type': 'progress', 'message': f'开始分析时间线是否合规'})
-            time_process(full_folder_path)
-            t6 = time.time()
-            cost_min = (t6 - t5) / 60
-            print(f"时间线处理耗时：{cost_min:.2f}分钟")
-            send_progress({'type': 'progress', 'message': f'时间线分析完成，耗时{cost_min}分钟'})
-            print("============ 时间线处理完成  ====================")
+        #     print("=================== 开始时间线处理 ==================")
+        #     send_progress({'type': 'progress', 'message': f'开始分析时间线是否合规'})
+        #     time_process(full_folder_path)
+        #     t6 = time.time()
+        #     cost_min = (t6 - t5) / 60
+        #     print(f"时间线处理耗时：{cost_min:.2f}分钟")
+        #     send_progress({'type': 'progress', 'message': f'时间线分析完成，耗时{cost_min}分钟'})
+        #     print("============ 时间线处理完成  ====================")
 
-            print("===========  开始生成文档 ===============")
-            send_progress({'type': 'progress', 'message': f'开始生成总结文档...'})
-            final_word_path = generate_word_file(full_folder_path)
-            task1_folder_path = full_folder_path + r"\result"
-            task2_folder_path = full_folder_path + r"\result"
-            output_folder_path = full_folder_path + r"\result\final_result"
-            if not os.path.exists(output_folder_path):
-                os.mkdir(output_folder_path)
-            run_auto_process(
-                task1_folder=task1_folder_path,
-                task2_folder=task2_folder_path,
-                output_folder=output_folder_path
-            )
-            word_temp_path = os.path.dirname(os.path.abspath(__file__))
-            word_filename = word_temp_path + r"\temp.docx"
-            word_output_path = output_folder_path + r"\案件审查报告.docx"
-            insert_to_word(
-                word_template_path=word_filename,
-                txt_folder_path=output_folder_path,
-                output_word_path=word_output_path
-            )
-            t7 = time.time()
-            cost_min = (t7 - t6) / 60
-            print(f"生成文档处理耗时：{cost_min:.2f}分钟")
-            send_progress({'type': 'progress', 'message': f'文档生成成功，耗时{cost_min}分钟'})
-            print("================ 文档生成完成 ===============")
+        #     print("===========  开始生成文档 ===============")
+        #     send_progress({'type': 'progress', 'message': f'开始生成总结文档...'})
+        #     final_word_path = generate_word_file(full_folder_path)
+        #     task1_folder_path = full_folder_path + r"\result"
+        #     task2_folder_path = full_folder_path + r"\result"
+        #     output_folder_path = full_folder_path + r"\result\final_result"
+        #     if not os.path.exists(output_folder_path):
+        #         os.mkdir(output_folder_path)
+        #     run_auto_process(
+        #         task1_folder=task1_folder_path,
+        #         task2_folder=task2_folder_path,
+        #         output_folder=output_folder_path
+        #     )
+        #     word_temp_path = os.path.dirname(os.path.abspath(__file__))
+        #     word_filename = word_temp_path + r"\temp.docx"
+        #     word_output_path = output_folder_path + r"\案件审查报告.docx"
+        #     insert_to_word(
+        #         word_template_path=word_filename,
+        #         txt_folder_path=output_folder_path,
+        #         output_word_path=word_output_path
+        #     )
+        #     t7 = time.time()
+        #     cost_min = (t7 - t6) / 60
+        #     print(f"生成文档处理耗时：{cost_min:.2f}分钟")
+        #     send_progress({'type': 'progress', 'message': f'文档生成成功，耗时{cost_min}分钟'})
+        #     print("================ 文档生成完成 ===============")
 
-        print("开始执行更新数据库")
-        # 更新数据库
-        send_progress({'type': 'progress', 'message': '[链条处理] 正在更新数据库...'})
-        task.file_path = word_output_path
-        task.status = "completed"
-        task.save()
-        print("数据库更新完成")
-        send_progress({'type': 'progress', 'message': '[链条处理] 链条处理完成！数据库已更新'})
+        # print("开始执行更新数据库")
+        # # 更新数据库
+        # send_progress({'type': 'progress', 'message': '[链条处理] 正在更新数据库...'})
+        # task.file_path = word_output_path
+        # task.status = "completed"
+        # task.save()
+        # print("数据库更新完成")
+        # send_progress({'type': 'progress', 'message': '[链条处理] 链条处理完成！数据库已更新'})
         
     except Exception as e:
         send_progress({
